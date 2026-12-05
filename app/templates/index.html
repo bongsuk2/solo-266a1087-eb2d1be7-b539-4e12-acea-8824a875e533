@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>录像归档联调页</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --ok:#1a7f37; --warn:#9a6700; --err:#cf222e; --muted:#57606a; --line:#d0d7de; }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+         margin: 0; background: #f6f8fa; color: #1f2328; }
+  header { background: #0b3d62; color: #fff; padding: 14px 22px; }
+  header h1 { margin: 0; font-size: 18px; }
+  header p { margin: 4px 0 0; font-size: 12px; opacity: .85; }
+  main { max-width: 1180px; margin: 18px auto; padding: 0 16px; display: grid; gap: 16px; }
+  section { background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; }
+  h2 { margin: 0 0 10px; font-size: 15px; }
+  h2 .hint { font-weight: normal; font-size: 12px; color: var(--muted); margin-left: 8px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { border-bottom: 1px solid var(--line); padding: 6px 8px; text-align: left; white-space: nowrap; }
+  th { color: var(--muted); font-weight: 600; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; }
+  .b-ok { background: #dafbe1; color: var(--ok); }
+  .b-warn { background: #fff8c5; color: var(--warn); }
+  .b-info { background: #ddf4ff; color: #0969da; }
+  button { cursor: pointer; border: 1px solid var(--line); background: #f6f8fa; border-radius: 6px;
+           padding: 4px 10px; font-size: 13px; }
+  button:hover { background: #eaeef2; }
+  button.primary { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+  button.primary:hover { background: #1a5fd0; }
+  button.danger { color: var(--err); }
+  input, select { padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; font-size: 13px; }
+  form .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  #msg { font-size: 13px; padding: 8px 10px; border-radius: 6px; display: none; }
+  #msg.ok { display: block; background: #dafbe1; color: var(--ok); }
+  #msg.warn { display: block; background: #fff8c5; color: var(--warn); }
+  #msg.err { display: block; background: #ffebe9; color: var(--err); }
+  .zones { display: flex; gap: 12px; flex-wrap: wrap; font-size: 13px; }
+  .zone-card { border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; background: #f6f8fa; }
+  .empty { color: var(--muted); font-size: 13px; padding: 6px 0; }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 900px) { .cols { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>录像归档联调页</h1>
+  <p>两个只追加区（zone0 / zone1）· 回执逐笔人工处置（投递 / 延迟 / 丢弃）· 登记后凭摄像头编号+片号取回原片</p>
+</header>
+<main>
+  <div id="msg"></div>
+
+  <section>
+    <h2>区状态<span class="hint">本地文件模拟，只从末尾追加</span></h2>
+    <div class="zones" id="zones"></div>
+  </section>
+
+  <div class="cols">
+    <section>
+      <h2>① 上传录像片段<span class="hint">选区写入；同号同内容只写一次，同号不同内容报冲突</span></h2>
+      <form id="uploadForm">
+        <div class="row">
+          <label>摄像头 <input name="camera_id" required placeholder="cam01" value="cam01"></label>
+          <label>片号 <input name="segment_no" required type="number" min="0" value="1" style="width:90px"></label>
+          <label>写入区
+            <select name="zone"><option value="0">zone0</option><option value="1">zone1</option></select>
+          </label>
+          <input name="file" type="file" required>
+          <button class="primary" type="submit">上传</button>
+        </div>
+      </form>
+    </section>
+
+    <section>
+      <h2>④ 按号取回（回放端）<span class="hint">凭摄像头编号+片号下载归档原片</span></h2>
+      <form id="downloadForm">
+        <div class="row">
+          <label>摄像头 <input name="camera_id" required placeholder="cam01" value="cam01"></label>
+          <label>片号 <input name="segment_no" required type="number" min="0" value="1" style="width:90px"></label>
+          <button class="primary" type="submit">下载原片</button>
+        </div>
+      </form>
+    </section>
+  </div>
+
+  <section>
+    <h2>② 待处置写盘回执<span class="hint">逐笔投递 / 延迟 / 丢弃；乱序投递仍按实际盘位登记；处置某一区不影响另一区写入与下载</span></h2>
+    <div id="receipts"></div>
+  </section>
+
+  <section>
+    <h2>③ 片段登记簿<span class="hint">区号、偏移、长度以实际盘位为准；已落盘但回执丢失显示“待核实”</span></h2>
+    <div id="segments"></div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const sha8 = (s) => esc(String(s).slice(0, 8));
+
+function showMsg(text, kind) {
+  const el = $('msg');
+  el.textContent = text;
+  el.className = kind || 'ok';
+  clearTimeout(showMsg._t);
+  showMsg._t = setTimeout(() => { el.className = ''; el.style.display = 'none'; }, 6000);
+  el.style.display = 'block';
+}
+
+async function api(url, opts) {
+  const resp = await fetch(url, opts);
+  let body = {};
+  try { body = await resp.json(); } catch (e) { /* 非 JSON */ }
+  return { status: resp.status, body };
+}
+
+async function refresh() {
+  let st;
+  try { st = await api('/api/state'); } catch (e) { return; }
+  const { zones, receipts, segments } = st.body;
+
+  $('zones').innerHTML = zones.map(z =>
+    `<div class="zone-card"><b>zone${z.zone}</b> · 已追加 <span class="mono">${z.size}</span> 字节<br>
+     <span class="mono" style="color:#57606a">${esc(z.path)}</span></div>`).join('');
+
+  if (!receipts.length) {
+    $('receipts').innerHTML = '<div class="empty">无待处置回执。上传片段后，回执会出现在这里等待处置。</div>';
+  } else {
+    $('receipts').innerHTML = `<table><thead><tr>
+      <th>回执</th><th>区号</th><th>摄像头</th><th>片号</th><th>偏移</th><th>长度</th><th>已等待</th><th>状态</th><th>处置</th>
+      </tr></thead><tbody>${receipts.map(r => `<tr>
+        <td class="mono" title="${esc(r.write_id)}">${sha8(r.write_id)}</td>
+        <td>zone${r.zone}</td><td>${esc(r.camera_id)}</td><td>${r.segment_no}</td>
+        <td class="mono">${r.offset}</td><td class="mono">${r.length}</td>
+        <td>${r.age_sec}s</td>
+        <td>${r.deliver_in_sec == null
+              ? '<span class="badge b-info">待处置</span>'
+              : `<span class="badge b-warn">${r.deliver_in_sec}s 后自动投递</span>`}</td>
+        <td>
+          <button onclick="act('${r.write_id}','deliver')">投递</button>
+          <button onclick="act('${r.write_id}','delay')">延迟10s</button>
+          <button class="danger" onclick="act('${r.write_id}','drop')">丢弃</button>
+        </td></tr>`).join('')}</tbody></table>`;
+  }
+
+  if (!segments.length) {
+    $('segments').innerHTML = '<div class="empty">登记簿为空。</div>';
+  } else {
+    $('segments').innerHTML = `<table><thead><tr>
+      <th>摄像头</th><th>片号</th><th>区号</th><th>偏移</th><th>长度</th><th>内容哈希</th><th>状态</th><th>操作</th>
+      </tr></thead><tbody>${segments.map(s => `<tr>
+        <td>${esc(s.camera_id)}</td><td>${s.segment_no}</td>
+        <td>zone${s.zone}</td><td class="mono">${s.offset}</td><td class="mono">${s.length}</td>
+        <td class="mono" title="${esc(s.sha256)}">${sha8(s.sha256)}</td>
+        <td>${s.status === 'registered'
+              ? '<span class="badge b-ok">已登记</span>'
+              : '<span class="badge b-warn">待核实</span>'}</td>
+        <td>${s.status === 'registered'
+              ? `<a href="/download?camera_id=${encodeURIComponent(s.camera_id)}&segment_no=${s.segment_no}"><button>下载</button></a>`
+              : '<span style="color:#57606a">不可下载</span>'}</td>
+      </tr>`).join('')}</tbody></table>`;
+  }
+}
+
+async function act(writeId, action) {
+  let r;
+  if (action === 'delay') {
+    r = await api(`/api/receipts/${writeId}/delay`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ seconds: 10 }) });
+  } else {
+    r = await api(`/api/receipts/${writeId}/${action}`, { method: 'POST' });
+  }
+  if (r.status >= 400) showMsg(r.body.message || '操作失败', 'err');
+  else showMsg(r.body.message, action === 'drop' ? 'warn' : 'ok');
+  refresh();
+}
+
+$('uploadForm').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const fd = new FormData(ev.target);
+  const r = await api('/api/upload', { method: 'POST', body: fd });
+  const kind = r.status === 409 ? 'err' : (r.body.result === 'written' || r.body.result === 'inflight' ? 'warn' : 'ok');
+  showMsg(`[${r.status}] ${r.body.message || ''}`, kind);
+  refresh();
+});
+
+$('downloadForm').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const fd = new FormData(ev.target);
+  const cam = fd.get('camera_id'), no = fd.get('segment_no');
+  const head = await fetch(`/download?camera_id=${encodeURIComponent(cam)}&segment_no=${encodeURIComponent(no)}`, { method: 'HEAD' });
+  if (head.ok) {
+    window.location = `/download?camera_id=${encodeURIComponent(cam)}&segment_no=${encodeURIComponent(no)}`;
+  } else {
+    let body = {}; try { body = await head.json(); } catch (e) {}
+    showMsg(`[${head.status}] ${body.message || '取回失败'}`, 'err');
+  }
+});
+
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>

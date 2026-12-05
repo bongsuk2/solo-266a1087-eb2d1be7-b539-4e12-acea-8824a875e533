@@ -1,0 +1,15 @@
+services:
+  archiver:
+    build: .
+    image: archive-demo:latest
+    ports:
+      - "8000:8000"
+    environment:
+      DATA_DIR: /data
+      PORT: "8000"
+    volumes:
+      - archive-data:/data   # 原数据卷：重启容器后仍在，用于演示找回盘位并补登记
+    restart: unless-stopped
+
+volumes:
+  archive-data:
