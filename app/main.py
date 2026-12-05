@@ -2,12 +2,17 @@
 
 路由：
   GET  /                              联调页
-  GET  /api/state                     区状态 + 待处置回执 + 登记簿
+  GET  /api/state                     区状态 + 待处置回执 + 登记簿 + 日志健康
+  GET  /api/journal/health            日志核对状态（healthy/repaired/degraded）
+  POST /api/journal/recheck           人工修复日志后重新核对，恢复写入
   POST /api/upload                    选区上传录像片段（multipart）
   POST /api/receipts/<write_id>/deliver  投递回执 -> 登记
   POST /api/receipts/<write_id>/delay    延迟回执（json: {"seconds": N}）
   POST /api/receipts/<write_id>/drop     丢弃回执 -> 待核实
   GET  /download?camera_id=&segment_no=  凭摄像头编号+片号取回原片
+
+日志中部损坏进入只读降级时，上传/回执处置返回 503 journal_unsafe；
+末条残缺自动修复后日志恢复可写（journal.state=repaired）。
 """
 from __future__ import annotations
 
@@ -17,7 +22,7 @@ import time
 
 from flask import Flask, Response, jsonify, render_template, request
 
-from .storage import ArchiveStorage, ConflictError, STATUS_REGISTERED
+from .storage import ArchiveStorage, ConflictError, JournalUnsafeError, STATUS_REGISTERED
 
 DEFAULT_DATA_DIR = os.environ.get("DATA_DIR", os.path.join(os.getcwd(), "data"))
 
@@ -49,7 +54,18 @@ def create_app(data_dir: str | None = None, sweep_interval: float = 0.3) -> Flas
             "zones": storage.zone_stats(),
             "receipts": [r.as_dict() for r in storage.list_receipts()],
             "segments": [s.as_dict() for s in storage.list_segments()],
+            "journal": storage.journal_health(),
         })
+
+    @app.get("/api/journal/health")
+    def journal_health():
+        return jsonify(storage.journal_health())
+
+    @app.post("/api/journal/recheck")
+    def journal_recheck():
+        health = storage.recheck_journal()
+        return jsonify({"journal": health,
+                        "message": health.get("message")}), 200
 
     # ------------------------------------------------------------ 上传
     @app.post("/api/upload")
@@ -78,6 +94,12 @@ def create_app(data_dir: str | None = None, sweep_interval: float = 0.3) -> Flas
 
         try:
             result = storage.ingest(camera_id, segment_no, zone, data)
+        except JournalUnsafeError as exc:
+            return jsonify({
+                "error": "journal_unsafe",
+                "message": str(exc),
+                "journal": exc.health,
+            }), 503
         except ConflictError as exc:
             existing = exc.existing
             return jsonify({
@@ -125,7 +147,21 @@ def create_app(data_dir: str | None = None, sweep_interval: float = 0.3) -> Flas
         }), 200
 
     # ------------------------------------------------------------ 回执处置
+    def _journal_gate():
+        """日志只读降级时，回执处置与上传一样暂停，返回错误响应或 None。"""
+        health = storage.journal_health()
+        if not health.get("writable", True):
+            return jsonify({
+                "error": "journal_unsafe",
+                "message": health.get("message") or "日志暂不可安全续写，回执处置已暂停",
+                "journal": health,
+            }), 503
+        return None
+
     def _receipt_action(write_id: str, action: str):
+        gated = _journal_gate()
+        if gated is not None:
+            return gated
         if action == "deliver":
             seg = storage.deliver_receipt(write_id)
             msg = "回执已投递，按实际盘位登记"
@@ -148,6 +184,9 @@ def create_app(data_dir: str | None = None, sweep_interval: float = 0.3) -> Flas
 
     @app.post("/api/receipts/<write_id>/delay")
     def receipt_delay(write_id: str):
+        gated = _journal_gate()
+        if gated is not None:
+            return gated
         body = request.get_json(silent=True) or {}
         try:
             seconds = float(body.get("seconds", 10))

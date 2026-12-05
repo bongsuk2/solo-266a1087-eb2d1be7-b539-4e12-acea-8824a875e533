@@ -36,6 +36,13 @@
   #msg.ok { display: block; background: #dafbe1; color: var(--ok); }
   #msg.warn { display: block; background: #fff8c5; color: var(--warn); }
   #msg.err { display: block; background: #ffebe9; color: var(--err); }
+  #journalBanner { display: none; border-radius: 8px; padding: 10px 14px; font-size: 13px; line-height: 1.6; }
+  #journalBanner.show { display: block; }
+  #journalBanner.healthy { background: #dafbe1; border: 1px solid #a6f0c6; color: var(--ok); }
+  #journalBanner.repaired { background: #fff8c5; border: 1px solid #eac54f; color: var(--warn); }
+  #journalBanner.degraded { background: #ffebe9; border: 1px solid #ffb3b8; color: var(--err); }
+  #journalBanner .j-title { font-weight: 700; margin-right: 6px; }
+  #journalBanner button { margin-left: 8px; }
   .zones { display: flex; gap: 12px; flex-wrap: wrap; font-size: 13px; }
   .zone-card { border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; background: #f6f8fa; }
   .empty { color: var(--muted); font-size: 13px; padding: 6px 0; }
@@ -50,6 +57,7 @@
 </header>
 <main>
   <div id="msg"></div>
+  <div id="journalBanner" role="status" aria-live="polite"></div>
 
   <section>
     <h2>区状态<span class="hint">本地文件模拟，只从末尾追加</span></h2>
@@ -100,6 +108,46 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const sha8 = (s) => esc(String(s).slice(0, 8));
 
+let journalWritable = true;
+
+function renderJournal(j) {
+  const el = $('journalBanner');
+  if (!j) { el.className = ''; el.innerHTML = ''; return; }
+  journalWritable = !!j.writable;
+  const state = j.state || 'healthy';
+  if (state === 'healthy') {
+    el.className = 'show healthy';
+    el.innerHTML = `<span class="j-title">日志正常</span>${esc(j.message || 'journal.jsonl 全部记录可解析，上传与回执处置可用。')}`;
+  } else if (state === 'repaired') {
+    const r = j.repair || {};
+    el.className = 'show repaired';
+    el.innerHTML = `<span class="j-title">启动恢复：末条残缺已修复，写入已重新开放</span>` +
+      `${esc(j.message || '')}` +
+      (r.backup ? `<br>备份文件：<span class="mono">${esc(r.backup)}</span>` : '') +
+      (r.identity_note ? `<br>${esc(r.identity_note)}` : '');
+  } else {
+    const lines = (j.bad_lines || []).map(b =>
+      `第 ${b.ordinal} 条（偏移 ${b.offset}${b.terminated ? '' : '，文件末尾半行'}）：${esc(b.error)}`).join('；');
+    el.className = 'show degraded';
+    el.innerHTML = `<span class="j-title">日志损坏，已进入只读模式：仅开放下载</span>` +
+      `${esc(j.message || '')}` +
+      (lines ? `<br>坏行核对：${lines}` : '') +
+      `<br>处置方式：为保留日志原样，系统不会改写 journal.jsonl；请人工核对修复后点击 ` +
+      `<button type="button" class="primary" onclick="recheckJournal()">重新检查日志</button> ` +
+      `或重启服务，日志可安全续写后上传与回执处置自动恢复。`;
+  }
+  // 上传表单随日志闸门启停（下载表单不受影响）
+  document.querySelectorAll('#uploadForm input, #uploadForm select, #uploadForm button')
+    .forEach(e => { e.disabled = !journalWritable; });
+}
+
+async function recheckJournal() {
+  const r = await api('/api/journal/recheck', { method: 'POST' });
+  if (r.status >= 400) showMsg(r.body.message || '重新检查失败', 'err');
+  else showMsg(r.body.message || '日志已重新核对', r.body.journal && r.body.journal.writable ? 'ok' : 'warn');
+  refresh();
+}
+
 function showMsg(text, kind) {
   const el = $('msg');
   el.textContent = text;
@@ -119,7 +167,8 @@ async function api(url, opts) {
 async function refresh() {
   let st;
   try { st = await api('/api/state'); } catch (e) { return; }
-  const { zones, receipts, segments } = st.body;
+  const { zones, receipts, segments, journal } = st.body;
+  renderJournal(journal);
 
   $('zones').innerHTML = zones.map(z =>
     `<div class="zone-card"><b>zone${z.zone}</b> · 已追加 <span class="mono">${z.size}</span> 字节<br>
@@ -128,6 +177,7 @@ async function refresh() {
   if (!receipts.length) {
     $('receipts').innerHTML = '<div class="empty">无待处置回执。上传片段后，回执会出现在这里等待处置。</div>';
   } else {
+    const gateAttr = journalWritable ? '' : 'disabled';
     $('receipts').innerHTML = `<table><thead><tr>
       <th>回执</th><th>区号</th><th>摄像头</th><th>片号</th><th>偏移</th><th>长度</th><th>已等待</th><th>状态</th><th>处置</th>
       </tr></thead><tbody>${receipts.map(r => `<tr>
@@ -139,9 +189,9 @@ async function refresh() {
               ? '<span class="badge b-info">待处置</span>'
               : `<span class="badge b-warn">${r.deliver_in_sec}s 后自动投递</span>`}</td>
         <td>
-          <button onclick="act('${r.write_id}','deliver')">投递</button>
-          <button onclick="act('${r.write_id}','delay')">延迟10s</button>
-          <button class="danger" onclick="act('${r.write_id}','drop')">丢弃</button>
+          <button ${gateAttr} onclick="act('${r.write_id}','deliver')">投递</button>
+          <button ${gateAttr} onclick="act('${r.write_id}','delay')">延迟10s</button>
+          <button class="danger" ${gateAttr} onclick="act('${r.write_id}','drop')">丢弃</button>
         </td></tr>`).join('')}</tbody></table>`;
   }
 
@@ -180,9 +230,14 @@ async function act(writeId, action) {
 
 $('uploadForm').addEventListener('submit', async (ev) => {
   ev.preventDefault();
+  if (!journalWritable) {
+    showMsg('日志处于只读降级状态：上传已暂停，请按页面顶部说明修复日志后再试', 'err');
+    return;
+  }
   const fd = new FormData(ev.target);
   const r = await api('/api/upload', { method: 'POST', body: fd });
-  const kind = r.status === 409 ? 'err' : (r.body.result === 'written' || r.body.result === 'inflight' ? 'warn' : 'ok');
+  const kind = r.status >= 400 ? 'err'
+    : (r.body.result === 'written' || r.body.result === 'inflight' ? 'warn' : 'ok');
   showMsg(`[${r.status}] ${r.body.message || ''}`, kind);
   refresh();
 });
